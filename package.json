@@ -1,0 +1,23 @@
+{
+  "name": "system-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "setup": "node setup.mjs",
+    "start": "node start.mjs",
+    "start:separate": "node start.mjs --mode 1",
+    "start:shared": "node start.mjs --mode 2",
+    "start:playwright": "node start.mjs --mode 3",
+    "start:devtools": "node start.mjs --mode 4",
+    "gateway": "node gateway.mjs",
+    "tunnel": "node run-tunnel.mjs",
+    "start:cloudflare": "node start.mjs --tunnel cloudflare",
+    "start:domain": "node start.mjs --tunnel cloudflare-named"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.15.0",
+    "@playwright/mcp": "latest",
+    "chrome-devtools-mcp": "latest"
+  }
+}

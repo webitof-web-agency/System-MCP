@@ -1,0 +1,18 @@
+# Secrets / per-person config - never commit (each teammate has their own)
+.env
+.env.*
+!.env.example
+
+# Per-machine state
+.last.json
+chrome-data/
+.playwright-mcp/
+
+# Dependencies and downloaded binaries (restore with: npm install && npm run setup)
+node_modules/
+bin/
+
+# OS / editor noise
+Thumbs.db
+.DS_Store
+*.log

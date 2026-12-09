@@ -1,0 +1,74 @@
+// Aggregates MCP servers into ONE streamable-HTTP endpoint (http://127.0.0.1:PORT/mcp).
+// Normally launched by start.mjs, which passes GATEWAY_SERVERS (JSON). Standalone default: both servers, separate browsers.
+import http from "node:http";
+import { binOf } from "./lib.mjs";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+
+const PORT = Number(process.env.GATEWAY_PORT || 3000);
+const HOST = "127.0.0.1";
+const MCP_PATH = process.env.GATEWAY_PATH || "/mcp";
+
+// Telemetry OFF by default for everything we launch.
+const NO_TELEMETRY = { CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS: "1", DO_NOT_TRACK: "1" };
+const DEVTOOLS_PRIVACY = ["--no-usage-statistics", "--no-performance-crux"];
+
+const servers = process.env.GATEWAY_SERVERS
+  ? JSON.parse(process.env.GATEWAY_SERVERS)
+  : {
+      playwright: { args: [binOf("@playwright/mcp"), "--browser", "chrome"] },
+      devtools: { args: [binOf("chrome-devtools-mcp"), ...DEVTOOLS_PRIVACY] },
+    };
+
+const clients = {};
+for (const [name, spec] of Object.entries(servers)) {
+  const c = new Client({ name: `gateway-${name}`, version: "1.0.0" });
+  await c.connect(new StdioClientTransport({
+    command: process.execPath, args: spec.args, stderr: "inherit",
+    env: { ...process.env, ...NO_TELEMETRY },
+  }));
+  clients[name] = c;
+  console.error(`[gateway] connected to ${name}`);
+}
+const prefixed = Object.keys(clients).length > 1; // single server -> original tool names
+
+async function listAll() {
+  const tools = [];
+  for (const [name, c] of Object.entries(clients))
+    for (const t of (await c.listTools()).tools) tools.push({ ...t, name: prefixed ? `${name}__${t.name}` : t.name });
+  return tools;
+}
+
+function route(full) {
+  if (!prefixed) { const [n] = Object.keys(clients); return [clients[n], full]; }
+  const i = full.indexOf("__");
+  return [clients[full.slice(0, i)], full.slice(i + 2)];
+}
+
+function makeServer() {
+  const s = new Server({ name: "system-mcp-gateway", version: "1.0.0" }, { capabilities: { tools: {} } });
+  s.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: await listAll() }));
+  s.setRequestHandler(CallToolRequestSchema, async (req) => {
+    const [client, name] = route(req.params.name);
+    if (!client) throw new Error(`Unknown tool: ${req.params.name}`);
+    return client.callTool({ name, arguments: req.params.arguments ?? {} });
+  });
+  return s;
+}
+
+const httpServer = http.createServer(async (req, res) => {
+  if (req.url === "/healthz") return void res.writeHead(200).end("ok");
+  if (new URL(req.url, "http://x").pathname !== MCP_PATH) return void res.writeHead(404).end();
+  const server = makeServer(); // stateless: fresh server+transport per request, shared upstream clients
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+  res.on("close", () => { transport.close(); server.close(); });
+  try { await server.connect(transport); await transport.handleRequest(req, res); }
+  catch (e) { console.error("[gateway] error", e); if (!res.headersSent) res.writeHead(500).end(); }
+});
+httpServer.listen(PORT, HOST, () => console.error(`[gateway] MCP endpoint: http://${HOST}:${PORT}${MCP_PATH}  (tools: ${Object.keys(clients).join(" + ")})`));
+
+const shutdown = async () => { httpServer.close(); await Promise.allSettled(Object.values(clients).map((c) => c.close())); process.exit(0); };
+process.on("SIGINT", shutdown); process.on("SIGTERM", shutdown);
