@@ -3,6 +3,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline/promises";
@@ -12,8 +13,6 @@ import { binOf } from "./lib.mjs";
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const DATA = path.join(ROOT, "chrome-data");
 const LAST = path.join(ROOT, ".last.json");
-const CHROME_PORT = 9222;
-const GATEWAY_PORT = Number(process.env.GATEWAY_PORT || 3000);
 const USER_DATA = path.join(process.env.LOCALAPPDATA, "Google", "Chrome", "User Data");
 
 const MODES = {
@@ -44,6 +43,18 @@ function readDotEnv() {
   }
   return out;
 }
+
+// Ports: real env vars win, then .env, then defaults.
+const DOTENV = readDotEnv();
+const GATEWAY_PORT = Number(process.env.GATEWAY_PORT || DOTENV.GATEWAY_PORT || 3000);
+const CHROME_PORT = Number(process.env.CHROME_PORT || DOTENV.CHROME_PORT || 9222);
+
+// true if something is already accepting connections on 127.0.0.1:port
+const portBusy = (port) => new Promise((res) => {
+  const s = net.connect({ port, host: "127.0.0.1" });
+  s.once("connect", () => { s.destroy(); res(true); });
+  s.once("error", () => res(false));
+});
 
 // ---------- args ----------
 const argv = process.argv.slice(2);
@@ -179,7 +190,10 @@ if (mode === "2") {
   const dir = prepareDir(profile, "shared");
   let up = false; try { up = (await fetch(`http://127.0.0.1:${CHROME_PORT}/json/version`)).ok; } catch {}
   if (up) console.log(`Reusing Chrome already listening on :${CHROME_PORT}`);
-  else {
+  else if (await portBusy(CHROME_PORT)) {
+    console.error(`\nPort ${CHROME_PORT} is already used by another program (often your normal Chrome with remote debugging on).\nClose it, or set a free port in .env, e.g.  CHROME_PORT=9333`);
+    process.exit(1);
+  } else {
     const c = spawn(chrome, [`--remote-debugging-port=${CHROME_PORT}`, `--user-data-dir=${dir}`, "--no-first-run", "--no-default-browser-check", ...(headless ? ["--headless=new"] : [])], { stdio: "ignore" });
     children.push(c);
     await waitFor(`http://127.0.0.1:${CHROME_PORT}/json/version`, 30, "Chrome debug port");
@@ -193,6 +207,10 @@ if (mode === "2") {
 }
 
 // Cloudflare quick tunnels are public and unauthenticated, so the MCP path gets a random secret per run.
+if (await portBusy(GATEWAY_PORT)) {
+  console.error(`\nPort ${GATEWAY_PORT} is already used by another program. Stop it, or set GATEWAY_PORT in .env to a free port\n(and point your Cloudflare public hostname's Service URL at that same port).`);
+  cleanup(); process.exit(1);
+}
 const mcpPath = tunnel === "cloudflare" ? `/mcp/${crypto.randomBytes(16).toString("hex")}` : named ? `/mcp/${named.secret}` : "/mcp";
 const env = { ...process.env, GATEWAY_PORT: String(GATEWAY_PORT), GATEWAY_SERVERS: JSON.stringify(servers), GATEWAY_PATH: mcpPath };
 const gw = spawn(process.execPath, ["gateway.mjs"], { cwd: ROOT, stdio: "inherit", env });
