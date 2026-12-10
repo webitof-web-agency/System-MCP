@@ -5,6 +5,7 @@ import { binOf, noDisplay } from "./lib.mjs";
 import fs from "node:fs";
 import { createChrome } from "./chrome.mjs";
 import { createCopilot, actionLabel } from "./copilot.mjs";
+import { pageImages, PAGE_IMAGES_TOOL } from "./images.mjs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -118,7 +119,7 @@ const SYSTEM_TOOLS = chrome ? [{
   name: "system__browser_visibility",
   description: "Show or hide the shared Chrome window by restarting it visible or headless. Open tabs close and any running action is interrupted; logins in the profile are kept.",
   inputSchema: { type: "object", properties: { mode: { type: "string", enum: ["visible", "headless", "toggle"], default: "toggle" } } },
-}] : [];
+}, PAGE_IMAGES_TOOL] : [];
 const textResult = (text, isError = false) => ({ content: [{ type: "text", text }], ...(isError ? { isError: true } : {}) });
 
 // The last complete upstream list is kept, so the tool list stays the same while Chrome restarts.
@@ -168,6 +169,10 @@ function makeServer() {
       if (browserState === "closed") {
         try { await ensureBrowser(); } catch (e) { return textResult(`Couldn't reopen the browser: ${e.message}`, true); }
       }
+    }
+    if (req.params.name === PAGE_IMAGES_TOOL.name && copilot) {
+      try { return await pageImages(copilot, req.params.arguments ?? {}); }
+      catch (e) { return textResult(`Couldn't read the page's images: ${e.message}`, true); }
     }
     const [client, name] = route(req.params.name);
     if (!client) throw new Error(`Unknown tool: ${req.params.name}`);
