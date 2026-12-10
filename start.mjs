@@ -118,7 +118,10 @@ const cleanup = () => { children.forEach((c) => killTree(c)); removeTemps(); }; 
 // Graceful stop, runs once. Chrome rewrites its profile while it shuts down, so a guest folder deleted right away
 // can reappear: keep deleting until our children have exited and the folders stay gone (max ~8 s, then SIGKILL).
 let stopping = null;
+const restoreTerminal = () => { if (process.stdin.isTTY && process.stdin.isRaw) process.stdin.setRawMode(false); };
 const shutdown = (code = 0) => stopping ??= (async () => {
+  restoreTerminal();
+  process.stdin.pause();
   children.forEach((c) => killTree(c));
   for (let i = 0, clean = 0; i < 16 && clean < 2; i++) {
     await sleep(500);
@@ -131,7 +134,7 @@ const shutdown = (code = 0) => stopping ??= (async () => {
 })();
 for (const sig of ["SIGINT", "SIGTERM", "SIGHUP", ...(IS_WIN ? ["SIGBREAK"] : [])])
   process.on(sig, () => { if (stopping) { children.forEach((c) => killTree(c, "SIGKILL")); removeTemps(); process.exit(130); } shutdown(0); });
-process.on("exit", cleanup);
+process.on("exit", () => { restoreTerminal(); cleanup(); });
 async function waitFor(url, secs, what) {
   for (let i = 0; i < secs * 2; i++) { try { if ((await fetch(url)).ok) return; } catch {} await sleep(500); }
   console.error(`Timed out waiting for ${what}`); await shutdown(1);
@@ -204,7 +207,8 @@ if (await portBusy(GATEWAY_PORT)) {
 const mcpPath = tunnel === "cloudflare" ? `/mcp/${crypto.randomBytes(16).toString("hex")}` : named ? `/mcp/${named.secret}` : "/mcp";
 const env = { ...process.env, GATEWAY_PORT: String(GATEWAY_PORT), GATEWAY_SERVERS: JSON.stringify(servers), GATEWAY_PATH: mcpPath,
   ...(gatewayChrome ? { GATEWAY_CHROME: JSON.stringify(gatewayChrome) } : {}) };
-const gw = spawn(process.execPath, ["gateway.mjs"], { cwd: ROOT, stdio: ["ignore", "inherit", "inherit"], env, ...groupSpawn });
+const gw = spawn(process.execPath, ["gateway.mjs"], { cwd: ROOT, stdio: ["ignore", "inherit", "inherit", "ipc"], env, ...groupSpawn });
+gw.on("message", (m) => { if (m?.message) console.log(m.message); });
 children.push(gw);
 gw.on("exit", (c) => { if (!stopping) console.error(`gateway exited (${c})`); shutdown(c ?? 1); });
 await waitFor(`http://127.0.0.1:${GATEWAY_PORT}/healthz`, 90, "gateway");
@@ -247,4 +251,17 @@ else if (tunnel === "cloudflare") {
   const t = spawn(process.execPath, ["run-tunnel.mjs"], { cwd: ROOT, stdio: ["ignore", "inherit", "inherit"], env, ...groupSpawn });
   children.push(t);
   t.on("exit", (c) => shutdown(c ?? 0));
+}
+
+// Mode 2 in a terminal: "h" shows/hides the shared Chrome live. Raw mode delivers Ctrl+C as a key, so handle it here.
+if (mode === "2" && process.stdin.isTTY) {
+  console.log("Press h to show/hide the browser, Ctrl+C to stop.");
+  process.stdin.setRawMode(true);
+  process.stdin.resume();
+  process.stdin.on("data", (d) => {
+    for (const ch of d.toString()) {
+      if (ch === "\x03") { shutdown(0); return; }
+      if ((ch === "h" || ch === "H") && !stopping && gw.connected) gw.send({ cmd: "toggle-headless" });
+    }
+  });
 }

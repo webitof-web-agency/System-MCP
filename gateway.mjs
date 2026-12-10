@@ -201,6 +201,13 @@ const httpServer = http.createServer(async (req, res) => {
 });
 httpServer.listen(PORT, HOST, () => console.error(`[gateway] MCP endpoint: http://${HOST}:${PORT}${MCP_PATH}  (tools: ${Object.keys(clients).join(" + ")})`));
 
+// "h" in the launcher's terminal (mode 2): start.mjs asks over IPC, the answer is printed there.
+process.on("message", async (m) => {
+  if (m?.cmd !== "toggle-headless") return;
+  const r = chrome ? await switchVisibility("toggle") : { ok: false, message: "Show/hide works in mode 2 only." };
+  process.send?.({ ok: r.ok, message: r.message });
+});
+
 let exiting = false;
 const shutdown = async () => {
   if (exiting) return; exiting = true;
