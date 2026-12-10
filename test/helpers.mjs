@@ -130,3 +130,29 @@ export function strayProcs() {
   }
   return out;
 }
+
+// Decode an image inside a page (via <img> + canvas) and read one pixel / its size. The page must allow data: images.
+const decodeExpr = (b64, mime, body) => `(async () => { const img = new Image(); img.src = "data:${mime};base64,${b64}"; await img.decode();
+  const c = document.createElement("canvas"); c.width = img.naturalWidth; c.height = img.naturalHeight;
+  const g = c.getContext("2d"); g.drawImage(img, 0, 0); ${body} })()`;
+async function evalIn(cdp, sessionId, expression) {
+  const r = await cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, sessionId);
+  if (r.exceptionDetails) throw new Error(`decode failed: ${r.exceptionDetails.exception?.description ?? r.exceptionDetails.text}`);
+  return r.result.value;
+}
+export const pixelAt = (cdp, sessionId, b64, mime, x, y) =>
+  evalIn(cdp, sessionId, decodeExpr(b64, mime, `return Array.from(g.getImageData(${Math.floor(x)}, ${Math.floor(y)}, 1, 1).data.slice(0, 3));`));
+export const imageSize = (cdp, sessionId, b64, mime) =>
+  evalIn(cdp, sessionId, decodeExpr(b64, mime, "return { width: c.width, height: c.height };"));
+
+// Our own CDP session to the first page whose URL contains `urlPart` (test-side inspection).
+export async function pageSession(port, urlPart) {
+  const { Cdp, browserWsUrl } = await import("../cdp.mjs");
+  const cdp = await Cdp.connect(await browserWsUrl(port));
+  const { targetInfos } = await cdp.send("Target.getTargets");
+  const t = targetInfos.find((i) => i.type === "page" && i.url.includes(urlPart));
+  if (!t) { cdp.close(); throw new Error(`no page with ${urlPart}: ${targetInfos.map((i) => i.url).join(", ")}`); }
+  const { sessionId } = await cdp.send("Target.attachToTarget", { targetId: t.targetId, flatten: true });
+  const evaluate = async (expression) => (await cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, sessionId)).result.value;
+  return { cdp, sessionId, evaluate, close: () => cdp.close() };
+}

@@ -1,0 +1,11 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Overlay fixture</title>
+<style>html,body{margin:0;background:#fff}#corner{position:fixed;left:0;top:0;width:60px;height:30px}#field{position:fixed;left:200px;top:200px}</style></head>
+<body>
+<button id="corner" onclick="document.getElementById('count').textContent = String(++window.clicks)">corner</button>
+<input id="field" aria-label="field">
+<p style="margin-top:80px;margin-left:120px"><a id="pop" href="plain.html" target="_blank">open plain</a>
+<button id="nuke" onclick="document.documentElement.innerHTML = '<head></head><body><p>wiped</p></body>'">nuke</button></p>
+<p style="margin-left:120px">clicks: <span id="count">0</span></p>
+<script>window.clicks = 0;</script>
+</body></html>

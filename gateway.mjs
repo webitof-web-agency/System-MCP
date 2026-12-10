@@ -2,7 +2,9 @@
 // Normally launched by start.mjs, which passes GATEWAY_SERVERS (JSON). Standalone default: both servers, separate browsers.
 import http from "node:http";
 import { binOf, noDisplay } from "./lib.mjs";
+import fs from "node:fs";
 import { createChrome } from "./chrome.mjs";
+import { createCopilot, actionLabel } from "./copilot.mjs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -61,12 +63,15 @@ const MSG = {
   closed: "Browser closed, it reopens on the next AI action",
 };
 let browserState = "ready"; // "ready" | "switching" | "closed"
-let afterBrowserStart = async () => {}; // filled in by the co-pilot (overlay) once attached
-const setAfterBrowserStart = (fn) => { afterBrowserStart = fn; };
+// Co-pilot: the gateway's own CDP link for the AI marker (and, later, images). Re-attached after every (re)start.
+const copilot = chrome ? createCopilot({ port: chromeSpec.port, overlaySource: fs.readFileSync(new URL("./overlay.js", import.meta.url), "utf8") }) : null;
+const afterBrowserStart = async () => { if (copilot) await copilot.attach(); };
+await afterBrowserStart().catch((e) => console.error("[copilot] attach failed", e.message));
 
 if (chrome) chrome.onUnexpectedExit(() => {
   if (browserState === "switching") return;
   browserState = "closed";
+  copilot?.detach();
   closeUpstreams();
   console.error(MSG.closed);
 });
@@ -80,6 +85,7 @@ async function switchVisibility(mode = "toggle") {
   const wasClosed = browserState === "closed";
   browserState = "switching";
   try {
+    copilot?.detach();
     await closeUpstreams();
     if (wasClosed) { chrome.headless = target; await chrome.start(); } else await chrome.restart({ headless: target });
     await connectUpstreams();
@@ -133,6 +139,22 @@ function route(full) {
   return [clients[full.slice(0, i)], full.slice(i + 2)];
 }
 
+// Around every proxied call in mode 2: show the action label; keep the marker out of screenshots and recordings.
+let recording = false;
+async function withMarker(fullName, call) {
+  copilot.setAction(actionLabel(fullName)).catch(() => {});
+  const shot = /screenshot/i.test(fullName);
+  const recStart = /screencast_start$/.test(fullName), recStop = /screencast_stop$/.test(fullName);
+  if (shot || recStart) await copilot.setHidden(true).catch(() => {});
+  let result, ok = false;
+  try { result = await call(); ok = !result?.isError; return result; }
+  finally {
+    if (recStart && ok) recording = true;
+    if (recStop) recording = false;
+    if (!recording && (shot || recStart || recStop)) copilot.setHidden(false).catch(() => {});
+  }
+}
+
 function makeServer() {
   const s = new Server({ name: "system-mcp-gateway", version: "1.0.0" }, { capabilities: { tools: {} } });
   s.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: await listAll() }));
@@ -149,7 +171,8 @@ function makeServer() {
     }
     const [client, name] = route(req.params.name);
     if (!client) throw new Error(`Unknown tool: ${req.params.name}`);
-    return client.callTool({ name, arguments: req.params.arguments ?? {} });
+    const call = () => client.callTool({ name, arguments: req.params.arguments ?? {} });
+    return copilot ? withMarker(req.params.name, call) : call();
   });
   return s;
 }
@@ -182,6 +205,7 @@ let exiting = false;
 const shutdown = async () => {
   if (exiting) return; exiting = true;
   httpServer.close();
+  copilot?.detach();
   await closeUpstreams();
   if (chrome) await chrome.stop().catch((e) => console.error("[gateway] chrome stop", e));
   process.exit(0);
