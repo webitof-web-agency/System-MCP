@@ -59,9 +59,22 @@ function makeServer() {
   return s;
 }
 
+// DNS-rebinding guard (MCP spec: servers MUST validate Origin). A web page in the user's own browser can reach
+// 127.0.0.1 through a rebound hostname; browsers then send its Origin. MCP clients (ChatGPT/Claude backends,
+// Claude Code, Codex, tunnels) send no Origin, and local tools like MCP Inspector send a loopback one.
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const originAllowed = (origin) => {
+  if (!origin) return true;
+  try { return LOOPBACK.has(new URL(origin).hostname); } catch { return false; }
+};
+
 const httpServer = http.createServer(async (req, res) => {
   if (req.url === "/healthz") return void res.writeHead(200).end("ok");
   if (new URL(req.url, "http://x").pathname !== MCP_PATH) return void res.writeHead(404).end();
+  if (!originAllowed(req.headers.origin)) {
+    console.error(`[gateway] refused request with Origin ${req.headers.origin}`);
+    return void res.writeHead(403).end();
+  }
   const server = makeServer(); // stateless: fresh server+transport per request, shared upstream clients
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
   res.on("close", () => { transport.close(); server.close(); });

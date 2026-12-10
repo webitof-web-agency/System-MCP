@@ -1,19 +1,20 @@
 // npm start                      -> interactive menu
 // npm start -- --mode 2 --profile guest|auto|"Profile 2" [--headless] [--tunnel openai|cloudflare|none|cloudflare-named] [--refresh]
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline/promises";
-import { fileURLToPath } from "node:url";
-import { binOf } from "./lib.mjs";
+import {
+  binOf, ROOT, IS_WIN, readDotEnv, chromeUserDataDir, findChrome, needsExplicitChrome, noDisplay,
+  copyProfile, groupSpawn, killTree, tunnelBin,
+} from "./lib.mjs";
 
-const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const DATA = path.join(ROOT, "chrome-data");
 const LAST = path.join(ROOT, ".last.json");
-const USER_DATA = path.join(process.env.LOCALAPPDATA, "Google", "Chrome", "User Data");
+const USER_DATA = chromeUserDataDir(); // Windows: %LOCALAPPDATA%\Google\Chrome\User Data, Linux: ~/.config/google-chrome, ...
 
 const MODES = {
   1: "Playwright + DevTools, each with its OWN browser",
@@ -28,21 +29,6 @@ const TUNNELS = {
   none: "No tunnel (local gateway only)",
   "cloudflare-named": "Cloudflare named tunnel on YOUR domain (stable URL; needs .env)",
 };
-
-// Minimal .env reader (KEY=value lines; ignores comments and PASTE_ placeholders).
-function readDotEnv() {
-  const f = path.join(ROOT, ".env");
-  const out = {};
-  if (!fs.existsSync(f)) return out;
-  for (const line of fs.readFileSync(f, "utf8").split(/\r?\n/)) {
-    if (line.trim().startsWith("#")) continue;
-    const i = line.indexOf("=");
-    if (i < 1) continue;
-    const v = line.slice(i + 1).trim().replace(/^["']|["']$/g, "");
-    if (v && !v.startsWith("PASTE") && v !== "...") out[line.slice(0, i).trim()] = v;
-  }
-  return out;
-}
 
 // Ports: real env vars win, then .env, then defaults.
 const DOTENV = readDotEnv();
@@ -70,12 +56,6 @@ function listProfiles() {
       .map((d) => ({ dir: d, name: st.info_cache[d].name }));
   } catch { return []; }
 }
-const findChrome = () => [
-  "C:/Program Files/Google/Chrome/Application/chrome.exe",
-  "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
-  path.join(process.env.LOCALAPPDATA, "Google/Chrome/Application/chrome.exe"),
-].find(fs.existsSync);
-
 // Chrome (>=136) refuses remote debugging on its default data dir, so "use my profile" = COPY it
 // into chrome-data/<profile>-<role>/Default (done once; --refresh to redo). Logins usually carry over.
 // "guest" = throwaway profile: fresh temp folder (no logins/history), deleted when you stop.
@@ -91,10 +71,9 @@ function prepareDir(profileDir, role) {
   if (fs.existsSync(path.join(dest, "Default")) && !flag("refresh")) return dest;
   console.log(`\nCopying Chrome profile "${profileDir}" -> ${dest}  (one time, caches skipped; close Chrome first for best results)`);
   fs.mkdirSync(dest, { recursive: true });
+  // "Local State" holds the key that decrypts saved logins (Windows: DPAPI, Linux: keyring, macOS: Keychain).
   fs.copyFileSync(path.join(USER_DATA, "Local State"), path.join(dest, "Local State"));
-  const r = spawnSync("robocopy", [path.join(USER_DATA, profileDir), path.join(dest, "Default"), "/E", "/R:0", "/W:0", "/NFL", "/NDL", "/NJH", "/NJS", "/NP",
-    "/XD", "Cache", "Code Cache", "GPUCache", "GrShaderCache", "Service Worker", "DawnCache", "optimization_guide_model_store"], { stdio: "inherit" });
-  if (r.status >= 8) { console.error("Profile copy failed."); process.exit(1); }
+  if (!copyProfile(path.join(USER_DATA, profileDir), path.join(dest, "Default"))) { console.error("Profile copy failed."); process.exit(1); }
   return dest;
 }
 
@@ -133,17 +112,29 @@ async function choose() {
 
 // ---------- helpers ----------
 const children = [];
-const kill = (c) => c.pid && spawnSync("taskkill", ["/PID", String(c.pid), "/T", "/F"], { stdio: "ignore" });
-const cleanup = () => {
-  children.forEach(kill);
-  while (tempDirs.length) { try { fs.rmSync(tempDirs.pop(), { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }); } catch {} }
-};
-for (const sig of ["SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"]) process.on(sig, () => { cleanup(); process.exit(0); });
-process.on("exit", cleanup);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const removeTemps = () => tempDirs.forEach((d) => { try { fs.rmSync(d, { recursive: true, force: true }); } catch {} });
+const cleanup = () => { children.forEach((c) => killTree(c)); removeTemps(); }; // sync last resort (process "exit")
+// Graceful stop, runs once. Chrome rewrites its profile while it shuts down, so a guest folder deleted right away
+// can reappear: keep deleting until our children have exited and the folders stay gone (max ~8 s, then SIGKILL).
+let stopping = null;
+const shutdown = (code = 0) => stopping ??= (async () => {
+  children.forEach((c) => killTree(c));
+  for (let i = 0, clean = 0; i < 16 && clean < 2; i++) {
+    await sleep(500);
+    if (i === 10) children.forEach((c) => killTree(c, "SIGKILL"));
+    const alive = children.some((c) => c.exitCode === null && c.signalCode === null);
+    clean = !alive && !tempDirs.some((d) => fs.existsSync(d)) ? clean + 1 : 0;
+    removeTemps();
+  }
+  process.exit(code);
+})();
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP", ...(IS_WIN ? ["SIGBREAK"] : [])])
+  process.on(sig, () => { if (stopping) { children.forEach((c) => killTree(c, "SIGKILL")); removeTemps(); process.exit(130); } shutdown(0); });
+process.on("exit", cleanup);
 async function waitFor(url, secs, what) {
   for (let i = 0; i < secs * 2; i++) { try { if ((await fetch(url)).ok) return; } catch {} await sleep(500); }
-  console.error(`Timed out waiting for ${what}`); cleanup(); process.exit(1);
+  console.error(`Timed out waiting for ${what}`); await shutdown(1);
 }
 
 // ---------- main ----------
@@ -156,10 +147,11 @@ if (tunnel === "openai") { // fail fast, before any browser/gateway is started
   const missing = ["CONTROL_PLANE_API_KEY", "CONTROL_PLANE_TUNNEL_ID"].filter((k) => !need(k));
   if (missing.length) { console.error(`\nOpenAI tunnel needs ${missing.join(" and ")} in .env (copy .env.example to .env and fill it in).\nOr choose the Cloudflare quick tunnel: npm run start:cloudflare`); process.exit(1); }
 }
-{ // required tunnel binaries (downloaded by `npm run setup`)
-  const bin = tunnel === "openai" ? "tunnel-client-runtime-cloudflared.exe" : tunnel.startsWith("cloudflare") ? "cloudflared.exe" : null;
-  if (bin && !fs.existsSync(path.join(ROOT, "bin", bin))) { console.error(`
-bin/${bin} not found. Run: npm run setup`); process.exit(1); }
+const CLOUDFLARED = tunnelBin("cloudflared");
+{ // required tunnel binaries (downloaded by `npm run setup`, or cloudflared from your package manager)
+  const bin = tunnel === "openai" ? "tunnel-client-runtime-cloudflared" : tunnel.startsWith("cloudflare") ? "cloudflared" : null;
+  if (bin && !tunnelBin(bin)) { console.error(`
+${bin} not found in bin/ or on PATH. Run: npm run setup`); process.exit(1); }
 }
 let named = null;
 if (tunnel === "cloudflare-named") { // fail fast too; keeps a STABLE secret in .env so the URL never changes
@@ -174,19 +166,21 @@ if (tunnel === "cloudflare-named") { // fail fast too; keeps a STABLE secret in 
   named = { token: e.CLOUDFLARE_TUNNEL_TOKEN, url: e.PUBLIC_URL.replace(/\/+$/, ""), secret: e.MCP_SECRET };
 }
 fs.writeFileSync(LAST, JSON.stringify({ mode, profile, tunnel }));
-const headless = flag("headless");
+let headless = flag("headless");
+if (!headless && noDisplay()) { headless = true; console.log("No display found (DISPLAY/WAYLAND_DISPLAY unset): running headless."); }
 console.log(`
 >> Tunnel: ${tunnel}`);
 console.log(`\n>> Mode ${mode}: ${MODES[mode]}\n>> Profile: ${profile === "auto" ? "dedicated automation profile" : profile === "guest" ? "guest (temporary, wiped on exit)" : `copy of "${profile}"`}${headless ? "\n>> Headless" : ""}\n`);
 
 const PW = binOf("@playwright/mcp"), DT = binOf("chrome-devtools-mcp");
-const dtBase = ["--no-usage-statistics", "--no-performance-crux", ...(headless ? ["--headless"] : [])];
-const pwBase = ["--browser", "chrome", ...(headless ? ["--headless"] : [])];
+const chrome = findChrome();
+if (!chrome) { console.error("Google Chrome / Chromium not found. Install it, or set CHROME_PATH in .env to its executable."); process.exit(1); }
+const explicit = needsExplicitChrome(chrome); // Chromium, Flatpak, Snap or CHROME_PATH: tell both servers where it is
+const dtBase = ["--no-usage-statistics", "--no-performance-crux", ...(headless ? ["--headless"] : []), ...(explicit ? ["--executablePath", chrome] : [])];
+const pwBase = ["--browser", "chrome", ...(headless ? ["--headless"] : []), ...(explicit ? ["--executable-path", chrome] : [])];
 const servers = {};
 
 if (mode === "2") {
-  const chrome = findChrome();
-  if (!chrome) { console.error("chrome.exe not found"); process.exit(1); }
   const dir = prepareDir(profile, "shared");
   let up = false; try { up = (await fetch(`http://127.0.0.1:${CHROME_PORT}/json/version`)).ok; } catch {}
   if (up) console.log(`Reusing Chrome already listening on :${CHROME_PORT}`);
@@ -194,7 +188,7 @@ if (mode === "2") {
     console.error(`\nPort ${CHROME_PORT} is already used by another program (often your normal Chrome with remote debugging on).\nClose it, or set a free port in .env, e.g.  CHROME_PORT=9333`);
     process.exit(1);
   } else {
-    const c = spawn(chrome, [`--remote-debugging-port=${CHROME_PORT}`, `--user-data-dir=${dir}`, "--no-first-run", "--no-default-browser-check", ...(headless ? ["--headless=new"] : [])], { stdio: "ignore" });
+    const c = spawn(chrome, [`--remote-debugging-port=${CHROME_PORT}`, `--user-data-dir=${dir}`, "--no-first-run", "--no-default-browser-check", ...(headless ? ["--headless=new"] : [])], { stdio: "ignore", ...groupSpawn });
     children.push(c);
     await waitFor(`http://127.0.0.1:${CHROME_PORT}/json/version`, 30, "Chrome debug port");
     console.log(`Shared Chrome up on :${CHROME_PORT}`);
@@ -209,18 +203,18 @@ if (mode === "2") {
 // Cloudflare quick tunnels are public and unauthenticated, so the MCP path gets a random secret per run.
 if (await portBusy(GATEWAY_PORT)) {
   console.error(`\nPort ${GATEWAY_PORT} is already used by another program. Stop it, or set GATEWAY_PORT in .env to a free port\n(and point your Cloudflare public hostname's Service URL at that same port).`);
-  cleanup(); process.exit(1);
+  await shutdown(1);
 }
 const mcpPath = tunnel === "cloudflare" ? `/mcp/${crypto.randomBytes(16).toString("hex")}` : named ? `/mcp/${named.secret}` : "/mcp";
 const env = { ...process.env, GATEWAY_PORT: String(GATEWAY_PORT), GATEWAY_SERVERS: JSON.stringify(servers), GATEWAY_PATH: mcpPath };
-const gw = spawn(process.execPath, ["gateway.mjs"], { cwd: ROOT, stdio: "inherit", env });
+const gw = spawn(process.execPath, ["gateway.mjs"], { cwd: ROOT, stdio: ["ignore", "inherit", "inherit"], env, ...groupSpawn });
 children.push(gw);
-gw.on("exit", (c) => { console.error(`gateway exited (${c})`); cleanup(); process.exit(c ?? 1); });
+gw.on("exit", (c) => { if (!stopping) console.error(`gateway exited (${c})`); shutdown(c ?? 1); });
 await waitFor(`http://127.0.0.1:${GATEWAY_PORT}/healthz`, 90, "gateway");
 
 if (tunnel === "none") console.log(`Gateway ready at http://127.0.0.1:${GATEWAY_PORT}${mcpPath} (no tunnel)`);
 else if (tunnel === "cloudflare") {
-  const cf = spawn(path.join(ROOT, "bin", "cloudflared.exe"), ["tunnel", "--no-autoupdate", "--url", `http://127.0.0.1:${GATEWAY_PORT}`], { stdio: ["ignore", "pipe", "pipe"] });
+  const cf = spawn(CLOUDFLARED, ["tunnel", "--no-autoupdate", "--url", `http://127.0.0.1:${GATEWAY_PORT}`], { stdio: ["ignore", "pipe", "pipe"], ...groupSpawn });
   children.push(cf);
   let shown = false;
   const onData = (d) => {
@@ -239,10 +233,10 @@ else if (tunnel === "cloudflare") {
     }
   };
   cf.stdout.on("data", onData); cf.stderr.on("data", onData);
-  cf.on("exit", (c) => { console.error(`cloudflared exited (${c})`); cleanup(); process.exit(c ?? 1); });
+  cf.on("exit", (c) => { if (!stopping) console.error(`cloudflared exited (${c})`); shutdown(c ?? 1); });
 } else if (named) {
   // Token goes via env (TUNNEL_TOKEN) so it doesn't appear in the process list.
-  const cf = spawn(path.join(ROOT, "bin", "cloudflared.exe"), ["tunnel", "--no-autoupdate", "run"], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, TUNNEL_TOKEN: named.token } });
+  const cf = spawn(CLOUDFLARED, ["tunnel", "--no-autoupdate", "run"], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, TUNNEL_TOKEN: named.token }, ...groupSpawn });
   children.push(cf);
   let shown = false;
   const onData = (d) => {
@@ -251,9 +245,9 @@ else if (tunnel === "cloudflare") {
     console.log(`\n==============================================================\n  Paste into ChatGPT / Claude as the MCP server URL:\n\n  ${named.url}${mcpPath}\n\n  Stable: same URL every run. Anyone with it can control the browser.\n==============================================================\n`);
   };
   cf.stdout.on("data", onData); cf.stderr.on("data", onData);
-  cf.on("exit", (c) => { console.error(`cloudflared exited (${c})`); cleanup(); process.exit(c ?? 1); });
+  cf.on("exit", (c) => { if (!stopping) console.error(`cloudflared exited (${c})`); shutdown(c ?? 1); });
 } else {
-  const t = spawn(process.execPath, ["run-tunnel.mjs"], { cwd: ROOT, stdio: "inherit", env });
+  const t = spawn(process.execPath, ["run-tunnel.mjs"], { cwd: ROOT, stdio: ["ignore", "inherit", "inherit"], env, ...groupSpawn });
   children.push(t);
-  t.on("exit", (c) => { cleanup(); process.exit(c ?? 0); });
+  t.on("exit", (c) => shutdown(c ?? 0));
 }

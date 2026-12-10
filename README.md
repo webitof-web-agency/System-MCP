@@ -12,7 +12,9 @@ ChatGPT / Claude / Codex ──► tunnel (optional) ──► gateway :3000 ─
 
 ## 1. Setup (once per person / PC)
 
-Requirements: Windows 10/11, Node 20+, Google Chrome, Git.
+Requirements: **Windows 10/11, Linux (x64/arm64) or macOS**, Node 20+, Google Chrome (or Chromium), Git.
+
+Windows (PowerShell):
 
 ```powershell
 git clone <this repo>  "System MCP"
@@ -21,6 +23,28 @@ npm install
 npm run setup                # downloads cloudflared + OpenAI tunnel-client into bin/ (SHA-256 verified)
 copy .env.example .env       # then fill in YOUR values (only needed for tunnel options 1 and 4)
 ```
+
+Linux / macOS (bash/zsh):
+
+```bash
+git clone <this repo> system-mcp && cd system-mcp
+npm install
+npm run setup                # same binaries, Linux/macOS build (needs unzip or python3 to extract)
+cp .env.example .env         # then fill in YOUR values (only needed for tunnel options 1 and 4)
+```
+
+### Linux notes
+- **Chrome**: Google Chrome from google.com (`/opt/google/chrome/chrome`) works out of the box. Chromium, Flatpak or
+  Snap browsers are found automatically (`chromium`, `chromium-browser`, `~/.var/app/...`, `~/snap/chromium/...`) and
+  their path is passed to both tools. If yours isn't found, set `CHROME_PATH` (and for profile copies,
+  `CHROME_USER_DATA_DIR`) in `.env`.
+- **No display** (SSH, server, container): if neither `DISPLAY` nor `WAYLAND_DISPLAY` is set, the launcher switches
+  to `--headless` by itself.
+- **cloudflared**: `npm run setup` puts it in `bin/`. A `cloudflared` from your package manager on `PATH` also works.
+- **Profile copies** keep logins best-effort: Chrome on Linux encrypts them with your desktop keyring (GNOME Keyring /
+  KWallet), so they carry over for the same user on the same machine only.
+- **Root / containers**: Chrome refuses to run as root without `--no-sandbox`; run as a normal user instead.
+- Stable-URL launcher: `./start-cloudflare-stable.sh` (twin of the Windows `.bat`).
 
 `bin/` (≈62 MB), `.env`, `chrome-data/` and `node_modules/` are git-ignored, so they are never committed.
 `npm run setup --force` re-downloads the binaries.
@@ -48,7 +72,7 @@ npm start -- --mode 3 --profile "Profile 2" --refresh     # re-copy that Chrome 
 ```
 
 Shortcuts: `npm run start:separate | start:shared | start:playwright | start:devtools | start:cloudflare | start:domain`.
-Stop everything with **Ctrl+C** (browsers, gateway and tunnel are all shut down).
+Stop everything with **Ctrl+C** (browsers, gateway and tunnel are shut down and guest profiles deleted; this can take a few seconds). Press Ctrl+C again to force it.
 
 ### Modes
 - **1 – separate**: Playwright and DevTools each launch their own Chrome. Independent tabs.
@@ -114,10 +138,10 @@ PC's `127.0.0.1:3000`.
 
 1. Cloudflare dashboard → **Zero Trust → Networks → Tunnels** (menu names move around; look for *Cloudflare
    Tunnels*) → **Create a tunnel** → *Cloudflared* → give it a name (e.g. `system-mcp-yourname`).
-2. On the install screen pick **Windows** and copy the **token** — the long `eyJ…` string after
+2. On the install screen pick your OS (any is fine) and copy the **token** — the long `eyJ…` string after
    `cloudflared.exe service install` (use the copy button next to the command).
    **Do not** run the `.msi` or `service install` command, and don't use the Docker tab: this launcher runs
-   `bin\cloudflared.exe` itself and stops it on Ctrl+C. A Windows service would keep the tunnel up forever, and inside
+   `bin/cloudflared` itself and stops it on Ctrl+C. A system service would keep the tunnel up forever, and inside
    Docker `127.0.0.1` would not reach the gateway.
 3. Add the route (**Public Hostname / "Add published application"**):
    - Subdomain: e.g. `devmcp`, Domain: your domain → hostname `devmcp.example.com`
@@ -220,7 +244,7 @@ Simpler, but you lose shared-browser mode, the profile menu, guest mode and the 
 > `claude mcp add --help` / `codex mcp add --help`.
 
 ## 6. Troubleshooting
-- **"bin/… not found. Run: npm run setup"** – the binaries are not committed; run `npm run setup`.
+- **"cloudflared / tunnel-client-runtime-cloudflared not found in bin/ or on PATH"** – the binaries are not committed; run `npm run setup`.
 - **"OpenAI tunnel needs … in .env"** / **"Cloudflare named tunnel needs … in .env"** – fill `.env` (see
   `.env.example`), or pick another tunnel.
 - **Random 404s or someone else's browser responds** – two PCs are using the same tunnel token / tunnel ID. Give
@@ -229,7 +253,12 @@ Simpler, but you lose shared-browser mode, the profile menu, guest mode and the 
 - **Port 9222 busy / "Reusing Chrome already listening"** – another Chrome with remote debugging is open; close it, or
   that Chrome is reused (and then your chosen profile is ignored).
 - **Profile copy errors / missing logins** – close Chrome and run with `--refresh`; or use profile 0 and log in once.
-- **Leftover `system-mcp-guest-*` folders in `%TEMP%`** – only after a force-kill; safe to delete.
+- **Leftover `system-mcp-guest-*` folders in `%TEMP%` / `/tmp`** – only after a force-kill; safe to delete.
+- **Linux: "Google Chrome / Chromium not found"** – install Chrome or Chromium, or set `CHROME_PATH` in `.env`.
+- **Linux: profile menu shows no profiles** – set `CHROME_USER_DATA_DIR` (e.g. `~/.config/google-chrome`) in `.env`.
+- **Linux: `npm run setup` "Extraction failed"** – install `unzip` (`sudo dnf install unzip` / `sudo apt install unzip`).
+- **"refused request with Origin …" in the log** – a web page tried to call the gateway (DNS-rebinding guard). MCP
+  clients don't send an Origin, so this is expected to block only browsers.
 - **Tools not showing in the client** – the client must reach the exact URL printed/documented above; with tunnel 2/4
   the path includes the secret (`/mcp/<secret>`), plain `/mcp` returns 404 by design.
 - **Cloudflare named tunnel exits immediately** – the token is wrong/expired; copy it again from the dashboard.
@@ -242,7 +271,8 @@ Simpler, but you lose shared-browser mode, the profile menu, guest mode and the 
 | `gateway.mjs` | Merges the MCP servers into one streamable-HTTP endpoint. |
 | `run-tunnel.mjs` | Starts OpenAI `tunnel-client` using `.env`. |
 | `setup.mjs` | `npm run setup`: downloads + verifies the official `bin/` binaries. |
-| `lib.mjs` | Small helper to locate the MCP server binaries. |
+| `lib.mjs` | Cross-platform helpers: MCP server binaries, Chrome + profile folders, profile copy, process cleanup, tunnel binaries. |
+| `start-cloudflare-stable.bat` / `.sh` | Double-click / one-command launcher for the named Cloudflare tunnel (Windows / Linux, macOS). |
 | `.env.example` | Documented template of every setting. Copy to `.env`. |
 | `.env` | **Your** secrets (tokens, keys, `MCP_SECRET`). Git-ignored. |
 | `bin/` | `tunnel-client` and `cloudflared` (official releases). Git-ignored; created by `npm run setup`. |
