@@ -1,7 +1,7 @@
 // Aggregates MCP servers into ONE streamable-HTTP endpoint (http://127.0.0.1:PORT/mcp).
 // Normally launched by start.mjs, which passes GATEWAY_SERVERS (JSON). Standalone default: both servers, separate browsers.
 import http from "node:http";
-import { binOf } from "./lib.mjs";
+import { binOf, noDisplay } from "./lib.mjs";
 import { createChrome } from "./chrome.mjs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -50,11 +50,81 @@ if (chrome) await chrome.start();
 await connectUpstreams();
 const prefixed = Object.keys(servers).length > 1; // single server -> original tool names
 
+// ---------- mode 2: browser state, live switch, relaunch after close ----------
+const MSG = {
+  restarting: "The browser is restarting; retry in a few seconds.",
+  notOwned: "Can't switch: Chrome was already running before System MCP started.",
+  noDisplay: "Can't show the browser: no display (DISPLAY/WAYLAND_DISPLAY unset).",
+  busy: "A switch is already in progress.",
+  visible: "Browser is now visible.",
+  headless: "Browser is now headless.",
+  closed: "Browser closed, it reopens on the next AI action",
+};
+let browserState = "ready"; // "ready" | "switching" | "closed"
+let afterBrowserStart = async () => {}; // filled in by the co-pilot (overlay) once attached
+const setAfterBrowserStart = (fn) => { afterBrowserStart = fn; };
+
+if (chrome) chrome.onUnexpectedExit(() => {
+  if (browserState === "switching") return;
+  browserState = "closed";
+  closeUpstreams();
+  console.error(MSG.closed);
+});
+
+async function switchVisibility(mode = "toggle") {
+  if (!chrome.owned) return { ok: false, headless: chrome.headless, message: MSG.notOwned };
+  if (browserState === "switching" || ensuring) return { ok: false, headless: chrome.headless, message: MSG.busy };
+  const target = mode === "toggle" ? !chrome.headless : mode === "headless";
+  if (!target && noDisplay()) return { ok: false, headless: chrome.headless, message: MSG.noDisplay };
+  if (browserState === "ready" && target === chrome.headless) return { ok: true, headless: target, message: target ? MSG.headless : MSG.visible };
+  const wasClosed = browserState === "closed";
+  browserState = "switching";
+  try {
+    await closeUpstreams();
+    if (wasClosed) { chrome.headless = target; await chrome.start(); } else await chrome.restart({ headless: target });
+    await connectUpstreams();
+    await afterBrowserStart().catch((e) => console.error("[copilot] attach failed", e.message));
+    browserState = "ready";
+    return { ok: true, headless: target, message: target ? MSG.headless : MSG.visible };
+  } catch (e) {
+    browserState = chrome.running ? "ready" : "closed";
+    if (browserState === "ready" && !Object.keys(clients).length) await connectUpstreams().catch(() => {});
+    return { ok: false, headless: chrome.headless, message: `Switch failed: ${e.message}` };
+  }
+}
+
+// Relaunch Chrome (same mode and profile) on the next call after it was closed. Concurrent callers share one relaunch.
+let ensuring = null;
+function ensureBrowser() {
+  if (!chrome || browserState !== "closed" || !chrome.owned) return Promise.resolve();
+  return ensuring ??= (async () => {
+    try {
+      await chrome.start();
+      await connectUpstreams();
+      await afterBrowserStart().catch((e) => console.error("[copilot] attach failed", e.message));
+      browserState = "ready";
+      console.error(`[gateway] Browser reopened (${chrome.headless ? "headless" : "visible"})`);
+    } finally { ensuring = null; }
+  })();
+}
+
+const SYSTEM_TOOLS = chrome ? [{
+  name: "system__browser_visibility",
+  description: "Show or hide the shared Chrome window by restarting it visible or headless. Open tabs close and any running action is interrupted; logins in the profile are kept.",
+  inputSchema: { type: "object", properties: { mode: { type: "string", enum: ["visible", "headless", "toggle"], default: "toggle" } } },
+}] : [];
+const textResult = (text, isError = false) => ({ content: [{ type: "text", text }], ...(isError ? { isError: true } : {}) });
+
+// The last complete upstream list is kept, so the tool list stays the same while Chrome restarts.
+let cachedTools = [];
 async function listAll() {
-  const tools = [];
-  for (const [name, c] of Object.entries(clients))
-    for (const t of (await c.listTools()).tools) tools.push({ ...t, name: prefixed ? `${name}__${t.name}` : t.name });
-  return tools;
+  if (browserState === "ready" && Object.keys(clients).length === Object.keys(servers).length) {
+    const tools = [];
+    for (const [name, c] of Object.entries(clients))
+      for (const t of (await c.listTools()).tools) tools.push({ ...t, name: prefixed ? `${name}__${t.name}` : t.name });
+    cachedTools = tools;
+  }
+  return [...cachedTools, ...SYSTEM_TOOLS];
 }
 
 function route(full) {
@@ -67,6 +137,16 @@ function makeServer() {
   const s = new Server({ name: "system-mcp-gateway", version: "1.0.0" }, { capabilities: { tools: {} } });
   s.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: await listAll() }));
   s.setRequestHandler(CallToolRequestSchema, async (req) => {
+    if (req.params.name === "system__browser_visibility" && chrome) {
+      const r = await switchVisibility(req.params.arguments?.mode ?? "toggle");
+      return textResult(r.message, !r.ok);
+    }
+    if (chrome) {
+      if (browserState === "switching") return textResult(MSG.restarting, true);
+      if (browserState === "closed") {
+        try { await ensureBrowser(); } catch (e) { return textResult(`Couldn't reopen the browser: ${e.message}`, true); }
+      }
+    }
     const [client, name] = route(req.params.name);
     if (!client) throw new Error(`Unknown tool: ${req.params.name}`);
     return client.callTool({ name, arguments: req.params.arguments ?? {} });
