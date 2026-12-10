@@ -1,0 +1,7 @@
+{
+  "manifest_version": 3,
+  "name": "System MCP test extension",
+  "version": "1.0",
+  "description": "Used by the System MCP tests only.",
+  "action": { "default_popup": "popup.html", "default_title": "System MCP test" }
+}

@@ -191,9 +191,9 @@ if (mode === "2") {
     console.error(`\nPort ${CHROME_PORT} is already used by another program (often your normal Chrome with remote debugging on).\nClose it, or set a free port in .env, e.g.  CHROME_PORT=9333`);
     process.exit(1);
   }
-  gatewayChrome = { path: chrome, userDataDir: dir, port: CHROME_PORT, headless, extraArgs: [] };
+  gatewayChrome = { path: chrome, userDataDir: dir, port: CHROME_PORT, headless, extraArgs: ["--enable-unsafe-extension-debugging"] };
   servers.playwright = { args: [PW, "--cdp-endpoint", `http://127.0.0.1:${CHROME_PORT}`] };
-  servers.devtools = { args: [DT, "--browserUrl", `http://127.0.0.1:${CHROME_PORT}`, "--no-usage-statistics", "--no-performance-crux"] };
+  servers.devtools = { args: [DT, "--browserUrl", `http://127.0.0.1:${CHROME_PORT}`, "--no-usage-statistics", "--no-performance-crux", "--categoryExtensions"] };
 } else {
   if (mode !== "4") servers.playwright = { args: [PW, ...pwBase, "--user-data-dir", prepareDir(profile, "playwright")] };
   if (mode !== "3") servers.devtools = { args: [DT, ...dtBase, "--userDataDir", prepareDir(profile, "devtools")] };

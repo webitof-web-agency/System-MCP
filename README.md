@@ -77,10 +77,38 @@ Stop everything with **Ctrl+C** (browsers, gateway and tunnel are shut down and 
 ### Modes
 - **1 – separate**: Playwright and DevTools each launch their own Chrome. Independent tabs.
 - **2 – shared**: one Chrome is started with remote debugging on port 9222; both tools drive the *same* tabs
-  (e.g. Playwright clicks, DevTools reads the console/network of that same page).
+  (e.g. Playwright clicks, DevTools reads the console/network of that same page). Mode 2 also has the extras below.
 - **3 / 4**: only one of the two tools.
 - When both tools run, tool names are prefixed: `playwright__browser_navigate`, `devtools__list_pages`.
   With a single tool the original names are kept.
+
+### Mode 2 extras
+In mode 2 the gateway starts and owns the shared Chrome, which gives it these extra features:
+
+- **AI marker.** Every tab the AI controls gets a blue frame, an "AI controlled · System MCP" label, a dot that
+  follows the AI's cursor, a ripple where it clicks, an outline on the field it types into, and a short label for the
+  current action ("Clicking", "Typing", …). The marker never blocks clicks, isn't in the page text the AI reads, and is
+  hidden while the AI takes a screenshot or records the screen.
+- **Show / hide the browser live.** Press **h** in the launcher's terminal, or ask the AI to use
+  `system__browser_visibility` (`visible`, `headless` or `toggle`). Chrome restarts in the other mode on the **same
+  profile**; the gateway, tunnel and URL keep running. Open tabs close and an action running at that moment fails;
+  logins stay (a guest profile is kept until you stop). With no display, showing the browser is refused.
+- **Closed window or crash.** If you close the Chrome window (or it crashes), the terminal prints
+  `Browser closed, it reopens on the next AI action` and the next AI call reopens it in the same mode and profile.
+  Press **h** to reopen it straight away.
+- **Images to the AI.** `system__page_images` finds the images on the page the AI is using (img/srcset, picture, CSS
+  backgrounds, inline SVG, `data:` images, favicon, og:image) and returns them **as images** to ChatGPT / Claude,
+  with each one's source URL, alt text, size and location; SVGs also come back as code. Nothing is saved to disk.
+  Defaults: 10 images per call (`limit`, up to 50; `offset` pages through), images under 32 px skipped (`minSize`),
+  shrunk to 1568 px on the long side (`maxEdge`, 256–4096), `scroll: true` scrolls first for lazy images,
+  `selector` limits it to part of the page, `url` picks another tab. Very large answers (over ~8 MB) list the rest as
+  text only.
+- **Extensions.** DevTools' extension tools are on: `devtools__list_extensions`, `install_extension`,
+  `trigger_extension_action` (opens an extension's toolbar popup), `reload_extension`, `uninstall_extension`.
+  Extensions already in your profile also work on pages as usual. `install_extension` only accepts folders inside the
+  system temp folder (`%TEMP%` / `/tmp`): DevTools' own safety limit, kept on purpose. Checked with Chrome 157.
+- If Chrome was **already running** on the debugging port before you started, it is reused: the marker, images and
+  extensions work, but show/hide and reopening are off (System MCP didn't start that Chrome, so it won't restart it).
 
 ### Profiles
 - **0 – automation profile**: fresh, persistent profile in `chrome-data/`. Log in once, it remembers.
@@ -252,6 +280,14 @@ Simpler, but you lose shared-browser mode, the profile menu, guest mode and the 
 - **Port 3000 busy** – set `GATEWAY_PORT=3001` in `.env` (and the Cloudflare Service URL to the same port).
 - **Port 9222 busy / "Reusing Chrome already listening"** – another Chrome with remote debugging is open; close it, or
   that Chrome is reused (and then your chosen profile is ignored).
+- **"Can't switch: Chrome was already running before System MCP started."** – a Chrome with remote debugging was
+  already open on the port, so it was reused (mode 2). Close it and start again to get show/hide back.
+- **"Can't show the browser: no display (DISPLAY/WAYLAND_DISPLAY unset)."** – you're on SSH or a server; the
+  browser can only run headless there.
+- **"The browser is restarting; retry in a few seconds."** – a show/hide switch was in progress; the AI just retries.
+- **The blue AI marker shows up in a screenshot** – after updating `@playwright/mcp` / `chrome-devtools-mcp`, a
+  screenshot or recording tool may have been renamed. The gateway hides the marker for tools whose name contains
+  `screenshot` and between `…screencast_start` and `…screencast_stop`; report the new name so the rule can be extended.
 - **Profile copy errors / missing logins** – close Chrome and run with `--refresh`; or use profile 0 and log in once.
 - **Leftover `system-mcp-guest-*` folders in `%TEMP%` / `/tmp`** – only after a force-kill; safe to delete.
 - **Linux: "Google Chrome / Chromium not found"** – install Chrome or Chromium, or set `CHROME_PATH` in `.env`.
@@ -268,7 +304,11 @@ Simpler, but you lose shared-browser mode, the profile menu, guest mode and the 
 | File | Purpose |
 |---|---|
 | `start.mjs` | Interactive launcher (menu, profiles, Chrome, gateway, tunnel). |
-| `gateway.mjs` | Merges the MCP servers into one streamable-HTTP endpoint. |
+| `gateway.mjs` | Merges the MCP servers into one streamable-HTTP endpoint; in mode 2 owns Chrome and adds the `system__*` tools. |
+| `chrome.mjs` / `cdp.mjs` | Mode 2: start/stop/restart the shared Chrome; minimal DevTools-protocol client (Node's built-in WebSocket). |
+| `copilot.mjs` / `overlay.js` | Mode 2: the AI marker drawn in every tab, hidden around screenshots. |
+| `images.mjs` | Mode 2: `system__page_images`. |
+| `test/` | Real-browser tests: `npm test` (Linux/macOS; uses ports 3311/9311). |
 | `run-tunnel.mjs` | Starts OpenAI `tunnel-client` using `.env`. |
 | `setup.mjs` | `npm run setup`: downloads + verifies the official `bin/` binaries. |
 | `lib.mjs` | Cross-platform helpers: MCP server binaries, Chrome + profile folders, profile copy, process cleanup, tunnel binaries. |

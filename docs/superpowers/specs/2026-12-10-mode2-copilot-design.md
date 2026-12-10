@@ -173,6 +173,10 @@ A small CDP client on Node's built-in `WebSocket`, connected to the browser endp
 - **Gate:** first test `list_extensions` / `install_extension` (with a tiny unpacked test extension) against Chrome 157
   on this machine. If it doesn't work, leave both flags out and add a README note. Extensions already installed in the
   profile work on pages either way.
+- **Gate result (2026-12-10, Google Chrome 157.0.8103.50, Fedora, chrome-devtools-mcp 1.15.0): passed.**
+  `install_extension` loaded the unpacked test extension, `list_extensions` showed it enabled, and
+  `trigger_extension_action` ran its toolbar button. DevTools only accepts extension folders under the OS temp folder,
+  because the gateway doesn't declare MCP roots; that limit stays (a remote AI shouldn't read arbitrary local folders).
 
 ### 7. Docs
 
