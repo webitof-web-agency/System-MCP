@@ -12,7 +12,7 @@ ChatGPT / Claude / Codex ──► tunnel (optional) ──► gateway :3000 ─
 
 ## 1. Setup (once per person / PC)
 
-Requirements: **Windows 10/11, Linux (x64/arm64) or macOS**, Node 20+, Google Chrome (or Chromium), Git.
+Requirements: **Windows 10/11, Linux (x64/arm64) or macOS**, Node 22+, Google Chrome (or Chromium), Git.
 
 Windows (PowerShell):
 
