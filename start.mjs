@@ -179,20 +179,16 @@ const explicit = needsExplicitChrome(chrome); // Chromium, Flatpak, Snap or CHRO
 const dtBase = ["--no-usage-statistics", "--no-performance-crux", ...(headless ? ["--headless"] : []), ...(explicit ? ["--executablePath", chrome] : [])];
 const pwBase = ["--browser", "chrome", ...(headless ? ["--headless"] : []), ...(explicit ? ["--executable-path", chrome] : [])];
 const servers = {};
+let gatewayChrome = null; // mode 2: the gateway launches (and can restart) the shared Chrome
 
 if (mode === "2") {
   const dir = prepareDir(profile, "shared");
   let up = false; try { up = (await fetch(`http://127.0.0.1:${CHROME_PORT}/json/version`)).ok; } catch {}
-  if (up) console.log(`Reusing Chrome already listening on :${CHROME_PORT}`);
-  else if (await portBusy(CHROME_PORT)) {
+  if (!up && await portBusy(CHROME_PORT)) {
     console.error(`\nPort ${CHROME_PORT} is already used by another program (often your normal Chrome with remote debugging on).\nClose it, or set a free port in .env, e.g.  CHROME_PORT=9333`);
     process.exit(1);
-  } else {
-    const c = spawn(chrome, [`--remote-debugging-port=${CHROME_PORT}`, `--user-data-dir=${dir}`, "--no-first-run", "--no-default-browser-check", ...(headless ? ["--headless=new"] : [])], { stdio: "ignore", ...groupSpawn });
-    children.push(c);
-    await waitFor(`http://127.0.0.1:${CHROME_PORT}/json/version`, 30, "Chrome debug port");
-    console.log(`Shared Chrome up on :${CHROME_PORT}`);
   }
+  gatewayChrome = { path: chrome, userDataDir: dir, port: CHROME_PORT, headless, extraArgs: [] };
   servers.playwright = { args: [PW, "--cdp-endpoint", `http://127.0.0.1:${CHROME_PORT}`] };
   servers.devtools = { args: [DT, "--browserUrl", `http://127.0.0.1:${CHROME_PORT}`, "--no-usage-statistics", "--no-performance-crux"] };
 } else {
@@ -206,7 +202,8 @@ if (await portBusy(GATEWAY_PORT)) {
   await shutdown(1);
 }
 const mcpPath = tunnel === "cloudflare" ? `/mcp/${crypto.randomBytes(16).toString("hex")}` : named ? `/mcp/${named.secret}` : "/mcp";
-const env = { ...process.env, GATEWAY_PORT: String(GATEWAY_PORT), GATEWAY_SERVERS: JSON.stringify(servers), GATEWAY_PATH: mcpPath };
+const env = { ...process.env, GATEWAY_PORT: String(GATEWAY_PORT), GATEWAY_SERVERS: JSON.stringify(servers), GATEWAY_PATH: mcpPath,
+  ...(gatewayChrome ? { GATEWAY_CHROME: JSON.stringify(gatewayChrome) } : {}) };
 const gw = spawn(process.execPath, ["gateway.mjs"], { cwd: ROOT, stdio: ["ignore", "inherit", "inherit"], env, ...groupSpawn });
 children.push(gw);
 gw.on("exit", (c) => { if (!stopping) console.error(`gateway exited (${c})`); shutdown(c ?? 1); });

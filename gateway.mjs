@@ -2,6 +2,7 @@
 // Normally launched by start.mjs, which passes GATEWAY_SERVERS (JSON). Standalone default: both servers, separate browsers.
 import http from "node:http";
 import { binOf } from "./lib.mjs";
+import { createChrome } from "./chrome.mjs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -23,17 +24,31 @@ const servers = process.env.GATEWAY_SERVERS
       devtools: { args: [binOf("chrome-devtools-mcp"), ...DEVTOOLS_PRIVACY] },
     };
 
+// Upstream MCP servers. Restartable (mode 2 restarts them when Chrome restarts); `clients` is mutated in place.
 const clients = {};
-for (const [name, spec] of Object.entries(servers)) {
-  const c = new Client({ name: `gateway-${name}`, version: "1.0.0" });
-  await c.connect(new StdioClientTransport({
-    command: process.execPath, args: spec.args, stderr: "inherit",
-    env: { ...process.env, ...NO_TELEMETRY },
-  }));
-  clients[name] = c;
-  console.error(`[gateway] connected to ${name}`);
+async function connectUpstreams() {
+  for (const [name, spec] of Object.entries(servers)) {
+    const c = new Client({ name: `gateway-${name}`, version: "1.0.0" });
+    await c.connect(new StdioClientTransport({
+      command: process.execPath, args: spec.args, stderr: "inherit",
+      env: { ...process.env, ...NO_TELEMETRY },
+    }));
+    clients[name] = c;
+    console.error(`[gateway] connected to ${name}`);
+  }
 }
-const prefixed = Object.keys(clients).length > 1; // single server -> original tool names
+async function closeUpstreams() {
+  const cs = Object.entries(clients);
+  for (const [name] of cs) delete clients[name];
+  await Promise.allSettled(cs.map(([, c]) => c.close()));
+}
+
+// Mode 2: the gateway owns the shared Chrome (start.mjs passes GATEWAY_CHROME).
+const chromeSpec = process.env.GATEWAY_CHROME ? JSON.parse(process.env.GATEWAY_CHROME) : null;
+const chrome = chromeSpec ? createChrome(chromeSpec) : null;
+if (chrome) await chrome.start();
+await connectUpstreams();
+const prefixed = Object.keys(servers).length > 1; // single server -> original tool names
 
 async function listAll() {
   const tools = [];
@@ -83,5 +98,12 @@ const httpServer = http.createServer(async (req, res) => {
 });
 httpServer.listen(PORT, HOST, () => console.error(`[gateway] MCP endpoint: http://${HOST}:${PORT}${MCP_PATH}  (tools: ${Object.keys(clients).join(" + ")})`));
 
-const shutdown = async () => { httpServer.close(); await Promise.allSettled(Object.values(clients).map((c) => c.close())); process.exit(0); };
+let exiting = false;
+const shutdown = async () => {
+  if (exiting) return; exiting = true;
+  httpServer.close();
+  await closeUpstreams();
+  if (chrome) await chrome.stop().catch((e) => console.error("[gateway] chrome stop", e));
+  process.exit(0);
+};
 process.on("SIGINT", shutdown); process.on("SIGTERM", shutdown);
